@@ -20,9 +20,8 @@ AUX_DIST                = $(ac_aux_dir)/config.guess \
 			$(ac_aux_dir)/install-sh \
 			$(ac_aux_dir)/ltconfig \
 			$(ac_aux_dir)/ltmain.sh \
-			$(ac_aux_dir)/missing \
-			$(ac_aux_dir)/mkinstalldirs
-EXTRA_DIST		= config.rpath mkinstalldirs  bootstrap scim-tables.spec
+			$(ac_aux_dir)/missing
+EXTRA_DIST		= config.rpath bootstrap
 
 AUTOMAKE_OPTIONS 	= gnu
 
