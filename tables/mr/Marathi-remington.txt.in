@@ -16,7 +16,7 @@ UUID = c6ff4215-19b8-4fdf-b7af-c7e90b373551
 ### This number must be less than 2^32.
 SERIAL_NUMBER = 20061020
 
-ICON = /usr/share/scim/icons/Marathi-remington.png
+ICON = @SCIM_ICONDIR@/Marathi-remington.png
 
 ### The default name of this table
 NAME = Remington
@@ -32,6 +32,7 @@ AUTHOR = Mohammad Umar -NRCFOSS(BOSS Team),C-DAC <omarm@cdac.in>
 
 ### Prompt string to be displayed in the status area.
 STATUS_PROMPT = Mr
+SYMBOL = हिं
 
 ### If true then the first candidate phrase
 ### will be selected automatically during inputing.

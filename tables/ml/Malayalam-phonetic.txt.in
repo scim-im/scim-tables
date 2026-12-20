@@ -17,7 +17,7 @@ UUID = 874c72b5-c882-4c7d-8cec-176fb75ca472
 ### This number must be less than 2^32.
 SERIAL_NUMBER = 20070528
 
-ICON = /usr/share/scim/icons/Malayalam-phonetic.png
+ICON = @SCIM_ICONDIR@/Malayalam-phonetic.png
 
 ### The default name of this table
 NAME = Swanalekha
@@ -33,6 +33,7 @@ AUTHOR = Santhosh Thottingal <santhosh00@gmail.com>, Swathanthra Malayalam Compu
 
 ### Prompt string to be displayed in the status area.
 STATUS_PROMPT = Ml
+SYMBOL = മ
 
 ### If true then the first candidate phrase
 ### will be selected automatically during inputing.
