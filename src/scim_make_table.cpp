@@ -34,6 +34,7 @@
 #define Uses_C_LOCALE
 #define Uses_SCIM_UTILITY
 
+#include <unistd.h>
 #include <scim.h>
 #include "scim_generic_table.h"
 #include "scim_table_private.h"
@@ -86,9 +87,9 @@ void self_learn (GenericTableLibrary &lib, const char *file)
         }
 
         buffer.push_back (0);
-        for (int i=0; i<buffer.size (); i++) {
+        for (int i=0; i<(int) buffer.size (); i++) {
             str = WideString ();
-            for (int j=0; j<maxlen; j++) {
+            for (int j=0; j<(int) maxlen; j++) {
                 if (buffer [j+i] == 0)
                     break;
                 str.push_back (buffer [j+i]);
@@ -214,7 +215,9 @@ int main (int argc, char * argv [])
 
     std::cout << _("Loading table file ") << argv [1] << _(" ...\n");
 
-    if (!phrase_lib.init (argv [1], "", (input_freq?input_freq:""))) {
+    // Read everything now: -of below removes its file before saving, and
+    // that file can be the -if or the table itself.
+    if (!phrase_lib.init (argv [1], "", (input_freq?input_freq:""), true)) {
         std::cerr << _("table file load failed!") << std::endl;
         return -1;
     }
@@ -224,10 +227,18 @@ int main (int argc, char * argv [])
         self_learn (phrase_lib, corpus);
     }
 
+    // A failed save has to fail the build that generates the tables.
+    int status = 0;
+
     if (output_freq != NULL) {
+        // Nothing is written without frequencies to save, and an old file
+        // left there would be taken for this table's.
+        unlink (output_freq);
         std::cout << _("Saving frequency table file ") << output_freq << _(" ...\n");
-        if (!phrase_lib.save ("", "", output_freq, binary)) 
+        if (!phrase_lib.save ("", "", output_freq, binary)) {
             std::cerr << _("frequency table file load failed!") << std::endl;
+            status = 1;
+        }
     }
 
     if (!no_save && output) {
@@ -235,10 +246,11 @@ int main (int argc, char * argv [])
 
         if (!phrase_lib.save (output, "", "", binary)) {
             std::cerr << _("Table file save failed!") << std::endl;
+            status = 1;
         }
     }
 
-    return 0;
+    return status;
 }
 /*
 vi:ts=4:nowrap:ai:expandtab

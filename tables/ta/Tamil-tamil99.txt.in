@@ -16,7 +16,7 @@ UUID = 886aaf00-fd86-46c9-a8c6-f170ec9dedbf
 ### This number must be less than 2^32.
 SERIAL_NUMBER = 20070502
 
-ICON = /usr/share/scim/icons/Tamil-tamil99.png
+ICON = @SCIM_ICONDIR@/Tamil-tamil99.png
 
 ### The default name of this table
 NAME = Tamil99
@@ -32,6 +32,7 @@ AUTHOR = Sudhakar U,BOSS(GNU/Linux) Team,C-DAC <sudhakaru@cdac.in>
 
 ### Prompt string to be displayed in the status area.
 STATUS_PROMPT = Ta
+SYMBOL = த
 
 ### If true then the first candidate phrase
 ### will be selected automatically during inputing.

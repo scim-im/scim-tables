@@ -24,8 +24,7 @@
  * $Id: scim_table_imengine.h,v 1.3 2005/10/26 07:53:53 suzhe Exp $
  */
 
-#if !defined (__SCIM_TABLE_IMENGINE_H)
-#define __SCIM_TABLE_IMENGINE_H
+#pragma once
 #include "scim_generic_table.h"
 
 /* phrase frequency cannot larger than this value (2^16 - 1) */
@@ -37,6 +36,21 @@
 #define SCIM_GT_PHRASE_FREQ_DELTA_SHIFT    10
 
 using namespace scim;
+
+// Identifies one version of a table file on disk: a rewrite within the same
+// second still changes the nanoseconds or the size.
+struct TableFileStamp
+{
+    time_t    sec  = 0;
+    long      nsec = 0;
+    long long size = -1;   // -1: no file / stat failed
+
+    bool exists () const { return size >= 0; }
+    bool operator == (const TableFileStamp &o) const {
+        return sec == o.sec && nsec == o.nsec && size == o.size;
+    }
+    bool operator != (const TableFileStamp &o) const { return !(*this == o); }
+};
 
 class TableFactory : public IMEngineFactoryBase
 {
@@ -65,6 +79,14 @@ class TableFactory : public IMEngineFactoryBase
     bool                  m_long_phrase_first;
 
     time_t                m_last_time;
+
+    // Auto-reload the table when its file changes on disk.
+    bool                  m_auto_reload;
+    int                   m_auto_reload_interval;  // min seconds between checks
+    TableFileStamp        m_table_stamp;           // the file as last loaded or saved
+    TableFileStamp        m_foreign_stamp;         // a different table found there
+    uint32                m_table_generation;      // bumped on every reload
+    time_t                m_last_reload_check;     // last time we stat()ed it
 
     Connection            m_reload_signal_connection;
 
@@ -103,6 +125,10 @@ private:
     String get_sys_table_user_file ();
 
     void refresh (bool rightnow = false);
+
+    // Reload the table file if it changed on disk (config-gated + throttled).
+    // Returns true if the table was actually reloaded.
+    bool reload_table ();
 };
 
 class TableInstance : public IMEngineInstanceBase
@@ -117,6 +143,9 @@ class TableInstance : public IMEngineInstanceBase
 
     bool m_forward;
     bool m_focused;
+
+    // The factory's table generation our offsets and labels were built for.
+    uint32 m_table_generation;
 
     std::vector<String>     m_inputted_keys;
     std::vector<WideString> m_converted_strings;
@@ -189,6 +218,9 @@ private:
 
     void initialize_properties ();
 
+    void set_candidate_labels ();
+    void sync_table ();
+
     void refresh_status_property ();
     void refresh_letter_property ();
     void refresh_punct_property ();
@@ -196,7 +228,6 @@ private:
     bool match_key_event (const std::vector<KeyEvent>& keyvec, const KeyEvent& key);
 };
 
-#endif
 /*
 vi:ts=4:nowrap:ai:expandtab
 */

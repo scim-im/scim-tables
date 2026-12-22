@@ -24,8 +24,7 @@
  * $Id: scim_generic_table.h,v 1.7 2006/08/23 10:25:32 suzhe Exp $
  */
 
-#if !defined (__SCIM_GENERIC_TABLE_H)
-#define __SCIM_GENERIC_TABLE_H
+#pragma once
 
 #include <scim_types.h>
 #include <scim_utility.h>
@@ -35,6 +34,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #define SCIM_GT_MAX_KEY_LENGTH           63
 
@@ -42,12 +42,14 @@
   #define SCIM_TABLE_SYSTEM_TABLE_DIR (SCIM_DATADIR SCIM_PATH_DELIM_STRING "tables")
 #endif
 
+// User table dirs live under the XDG data dir (scim_get_user_data_dir(),
+// i.e. $XDG_CONFIG_HOME/scim, falling back to ~/.scim), matching scim.
 #ifndef SCIM_TABLE_USER_TABLE_DIR
-  #define SCIM_TABLE_USER_TABLE_DIR (SCIM_PATH_DELIM_STRING ".scim" SCIM_PATH_DELIM_STRING "user-tables")
+  #define SCIM_TABLE_USER_TABLE_DIR (SCIM_PATH_DELIM_STRING "user-tables")
 #endif
 
 #ifndef SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR
-  #define SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR (SCIM_PATH_DELIM_STRING ".scim" SCIM_PATH_DELIM_STRING "sys-tables")
+  #define SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR (SCIM_PATH_DELIM_STRING "sys-tables")
 #endif
 
 using namespace scim;
@@ -61,6 +63,7 @@ class GenericTableHeader
 
     String                 m_languages;
     String                 m_status_prompt;
+    String                 m_symbol;
 
     String                 m_valid_input_chars;
     String                 m_key_end_chars;
@@ -114,6 +117,11 @@ public:
 
     String     get_languages         () const { return m_languages; }
     WideString get_status_prompt     () const { return utf8_mbstowcs (m_status_prompt); }
+    /** A few characters identifying this table, drawn as text by a panel where
+     *  an icon could not follow the theme's colours. Distinct from the status
+     *  prompt, which reports input mode and is commonly the same for every
+     *  table. */
+    String     get_symbol            () const { return m_symbol; }
 
     String     get_valid_input_chars () const { return m_valid_input_chars; }
     String     get_key_end_chars     () const { return m_key_end_chars; }
@@ -239,6 +247,11 @@ public:
         m_status_prompt = utf8_wcstombs (prompt);
     }
 
+    void set_symbol         (const String & symbol) {
+        m_updated = true;
+        m_symbol = symbol;
+    }
+
     void set_single_wildcard_chars (const String & single) {
         m_updated = true;
         m_single_wildcard_chars = single;
@@ -310,6 +323,10 @@ public:
     bool updated () const {
         return m_updated;
     }
+
+    // Saving clears the flag before the file is known to be complete; a save
+    // that then fails puts it back so the change is written next time.
+    void set_updated () const { m_updated = true; }
 
     bool valid () const {
         return m_uuid.length () && m_max_key_length && m_valid_input_chars.length ();
@@ -487,6 +504,13 @@ public:
     GenericTableContent ();
     ~GenericTableContent ();
 
+    // Owns raw buffers (or a mapping), so it must not be copied; std::swap
+    // on it used to copy and double free.
+    GenericTableContent (const GenericTableContent &) = delete;
+    GenericTableContent & operator = (const GenericTableContent &) = delete;
+
+    void swap (GenericTableContent &other);
+
     bool init           (const GenericTableHeader& header);
 
     bool load_text (FILE *fp);
@@ -504,6 +528,7 @@ public:
     bool valid () const;
 
     bool updated () const { return m_updated; }
+    void set_updated () const { m_updated = true; }
 
     void clear ();
 
@@ -558,7 +583,7 @@ public:
     bool set_phrase_frequency (uint32 offset, int freq) {
         unsigned char *p = m_content + offset;
 
-        if (offset < m_content_size && (*p & 0x80)) {
+        if (offset < m_content_size && m_content_size - offset >= 4 && (*p & 0x80)) {
             scim_uint16tobytes (p+2, (freq>0xFFFF)?0xFFFF:freq);
             *p |= 0x40;
             m_updated = true;
@@ -623,7 +648,15 @@ public:
     GenericTableLibrary ();
 
     bool init (const String &sys, const String &usr = "", const String &freq = "", bool all = false);
-    bool save (const String &sys, const String &usr = "", const String &freq = "", bool binary = false);
+    // usr_stat, if given, receives the status of the user file just written,
+    // taken before it replaced the old one, so it describes our own write
+    // even if another process replaces the file right after.
+    bool save (const String &sys, const String &usr = "", const String &freq = "", bool binary = false,
+               struct stat *usr_stat = 0);
+
+    // Exchange the entire loaded state with another library in O(1); used to
+    // swap in a freshly reloaded table atomically.
+    void swap (GenericTableLibrary &other);
 
     bool valid () const {
         return m_header_loaded && m_header.valid ();
@@ -862,6 +895,10 @@ public:
         return m_header.get_status_prompt ();
     }
 
+    String get_symbol () const {
+        return m_header.get_symbol ();
+    }
+
     String get_language () const {
         String langs = m_header.get_languages ();
         return scim_validate_language (langs.substr (0, langs.find (',')));
@@ -1066,6 +1103,10 @@ public:
         m_header.set_languages (languages);
     }
 
+    void set_symbol (const String & symbol) {
+        m_header.set_symbol (symbol);
+    }
+
     void set_status_prompt (const WideString & prompt) {
         m_header.set_status_prompt (prompt);
     }
@@ -1116,8 +1157,6 @@ public:
         m_header.set_keyboard_layout (layout);
     }
 };
-
-#endif
 
 /*
 vi:ts=4:nowrap:ai:expandtab

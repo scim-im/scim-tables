@@ -70,6 +70,8 @@
 #define SCIM_CONFIG_IMENGINE_TABLE_USER_PHRASE_FIRST      "/IMEngine/Table/UserPhraseFirst"
 #define SCIM_CONFIG_IMENGINE_TABLE_LONG_PHRASE_FIRST      "/IMEngine/Table/LongPhraseFirst"
 #define SCIM_CONFIG_IMENGINE_TABLE_SHOW_KEY_HINT          "/IMEngine/Table/ShowKeyHint"
+#define SCIM_CONFIG_IMENGINE_TABLE_AUTO_RELOAD            "/IMEngine/Table/AutoReload"
+#define SCIM_CONFIG_IMENGINE_TABLE_AUTO_RELOAD_INTERVAL   "/IMEngine/Table/AutoReloadInterval"
 
 #define SCIM_PROP_STATUS                                  "/IMEngine/Table/Status"
 #define SCIM_PROP_LETTER                                  "/IMEngine/Table/Letter"
@@ -103,12 +105,13 @@ _get_table_list (std::vector<String> &table_list, const String &path)
     if (dir != NULL) {
         struct dirent *file = readdir (dir);
         while (file != NULL) {
-            struct stat filestat;
-            String absfn = path + SCIM_PATH_DELIM_STRING + file->d_name;
-            stat (absfn.c_str (), &filestat);
-
-            if (S_ISREG (filestat.st_mode))
-                table_list.push_back (absfn);
+            // Hidden files include tables still being saved.
+            if (file->d_name [0] != '.') {
+                struct stat filestat;
+                String absfn = path + SCIM_PATH_DELIM_STRING + file->d_name;
+                if (stat (absfn.c_str (), &filestat) == 0 && S_ISREG (filestat.st_mode))
+                    table_list.push_back (absfn);
+            }
 
             file = readdir (dir);
         }
@@ -125,7 +128,7 @@ extern "C" {
 
     void scim_module_exit (void)
     {
-        for (int i=0; i<_scim_number_of_tables; ++i)
+        for (int i=0; i<(int) _scim_number_of_tables; ++i)
             _scim_table_factories [i].reset ();
 
         _scim_config.reset ();
@@ -136,7 +139,7 @@ extern "C" {
         _scim_config = config;
 
         _get_table_list (_scim_sys_table_list, SCIM_TABLE_SYSTEM_TABLE_DIR);
-        _get_table_list (_scim_user_table_list, scim_get_home_dir () + SCIM_TABLE_USER_TABLE_DIR);
+        _get_table_list (_scim_user_table_list, scim_get_user_data_dir () + SCIM_TABLE_USER_TABLE_DIR);
 
         _scim_number_of_tables = _scim_sys_table_list.size () + _scim_user_table_list.size (); 
 
@@ -179,9 +182,16 @@ TableFactory::TableFactory (const ConfigPointer &config)
       m_user_phrase_first (false),
       m_long_phrase_first (false),
       m_last_time ((time_t)0),
+      m_auto_reload (false),
+      m_auto_reload_interval (10),
+      m_table_generation (0),
+      m_last_reload_check ((time_t)0),
       m_status_property (SCIM_PROP_STATUS, ""),
-      m_letter_property (SCIM_PROP_LETTER, _("Full/Half Letter")),
-      m_punct_property (SCIM_PROP_PUNCT, _("Full/Half Punct"))
+      // Labels report the current mode and are corrected by
+      // refresh_letter_property () / refresh_punct_property () as soon as an
+      // instance is focused; half width is the usual starting state.
+      m_letter_property (SCIM_PROP_LETTER, _("Half Letter")),
+      m_punct_property (SCIM_PROP_PUNCT, _("Half Punct"))
 {
     init (m_config);
 
@@ -235,6 +245,12 @@ TableFactory::init (const ConfigPointer &config)
         m_long_phrase_first = config->read (String (SCIM_CONFIG_IMENGINE_TABLE_LONG_PHRASE_FIRST), false);
 
         m_user_table_binary = config->read (String (SCIM_CONFIG_IMENGINE_TABLE_USER_TABLE_BINARY), false);
+
+        m_auto_reload = config->read (String (SCIM_CONFIG_IMENGINE_TABLE_AUTO_RELOAD), false);
+
+        m_auto_reload_interval = config->read (String (SCIM_CONFIG_IMENGINE_TABLE_AUTO_RELOAD_INTERVAL), 10);
+        if (m_auto_reload_interval < 1)
+            m_auto_reload_interval = 1;
     }
 
     m_last_time = time (NULL);
@@ -345,6 +361,26 @@ TableFactory::create_instance (const String& encoding, int id)
     return new TableInstance (this, encoding, id);
 }
 
+static TableFileStamp
+stamp_from_stat (const struct stat &st)
+{
+    TableFileStamp stamp;
+    stamp.sec  = st.st_mtim.tv_sec;
+    stamp.nsec = st.st_mtim.tv_nsec;
+    stamp.size = st.st_size;
+    return stamp;
+}
+
+static TableFileStamp
+get_file_stamp (const String &file)
+{
+    struct stat st;
+
+    if (file.length () && stat (file.c_str (), &st) == 0)
+        return stamp_from_stat (st);
+    return TableFileStamp ();
+}
+
 bool
 TableFactory::load_table (const String &table_file, bool user_table)
 {
@@ -363,8 +399,71 @@ TableFactory::load_table (const String &table_file, bool user_table)
     }
 
     set_languages (m_table.get_languages ());
+    set_symbol (m_table.get_symbol ());
+
+    m_table_stamp = get_file_stamp (m_table_filename);
+    m_last_reload_check = time (NULL);
 
     return m_table.valid ();
+}
+
+bool
+TableFactory::reload_table ()
+{
+    if (!m_auto_reload || m_table_filename.empty ())
+        return false;
+
+    // Throttle: only stat the file at most once per interval, measured from
+    // the previous check (not from the file's mtime).
+    // (A clock that went backwards counts as due.)
+    time_t now = time (NULL);
+    if (now >= m_last_reload_check && now - m_last_reload_check < m_auto_reload_interval)
+        return false;
+    m_last_reload_check = now;
+
+    // Missing (e.g. mid-replace) or unchanged -> keep the current table.
+    TableFileStamp stamp = get_file_stamp (m_table_filename);
+    if (!stamp.exists () || stamp == m_table_stamp || stamp == m_foreign_stamp)
+        return false;
+
+    // Keep what was learned since the last save: a system table's learned
+    // data lives in separate files, which the fresh load reads back. A user
+    // table is itself the file that changed, so the edit on disk wins.
+    if (!m_is_user_table)
+        save ();
+
+    // Load into a fresh library and only swap it in on success, so a failed
+    // or partial load never leaves the factory with an empty table.
+    GenericTableLibrary fresh;
+    // Load the content now rather than lazily, so the check below covers
+    // it: a file that changed while we read it may be half written, so
+    // leave it for the next check.
+    bool ok = m_is_user_table
+        ? fresh.init ("", m_table_filename, "", true)
+        : fresh.init (m_table_filename,
+                      get_sys_table_user_file (),
+                      get_sys_table_freq_file (), true);
+
+    if (!ok || !fresh.valid ()
+        || get_file_stamp (m_table_filename) != stamp)
+        return false;
+
+    // A different table installed under the same file name is a new engine,
+    // not an edit: the backend knows this factory by its UUID, so leave the
+    // swap to the next restart. Remember the file so it is not re-read on
+    // every check; m_table_stamp stays as it was, so save () still will not
+    // write this table over it.
+    if (fresh.get_uuid () != m_table.get_uuid ()) {
+        m_foreign_stamp = stamp;
+        return false;
+    }
+
+    m_table.swap (fresh);
+    m_table_stamp = stamp;
+    ++ m_table_generation;
+    set_languages (m_table.get_languages ());
+    set_symbol (m_table.get_symbol ());
+    return true;
 }
 
 void
@@ -383,9 +482,26 @@ TableFactory::save ()
 {
     if (!m_table.valid () || !m_table.updated ()) return;
 
-    if (m_is_user_table)
-        m_table.save ("", m_table_filename, "", m_user_table_binary);
-    else
+    if (m_is_user_table) {
+        // An edit made on disk since we loaded wins: do not write the old
+        // table over it. With auto-reload on, the next focus loads it;
+        // otherwise the next start does.
+        if (get_file_stamp (m_table_filename) != m_table_stamp)
+            return;
+
+        // Our own write is not an edit on disk: note it so the next focus
+        // does not reload the table we just saved. Noted from the file as
+        // written, not by looking at the path again, where another process
+        // may have put its own by then.
+        // (Left as it is now when there was nothing to write.)
+        struct stat st;
+        if (stat (m_table_filename.c_str (), &st) != 0) {
+            memset (&st, 0, sizeof (st));
+            st.st_size = -1;
+        }
+        if (m_table.save ("", m_table_filename, "", m_user_table_binary, &st))
+            m_table_stamp = stamp_from_stat (st);
+    } else
         m_table.save ("", get_sys_table_user_file (), get_sys_table_freq_file (), m_user_table_binary);
 }
 
@@ -403,7 +519,7 @@ TableFactory::get_sys_table_freq_file ()
         else
             tf = m_table_filename;
 
-        fn = scim_get_home_dir () + SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR;
+        fn = scim_get_user_data_dir () + SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR;
 
         if (access (fn.c_str (), R_OK | W_OK) != 0) {
             if (!scim_make_dir (fn))
@@ -429,7 +545,7 @@ TableFactory::get_sys_table_user_file ()
         else
             tf = m_table_filename;
 
-        fn = scim_get_home_dir () + SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR;
+        fn = scim_get_user_data_dir () + SCIM_TABLE_SYSTEM_UPDATE_TABLE_DIR;
 
         if (access (fn.c_str (), R_OK | W_OK) != 0) {
             if (!scim_make_dir (fn))
@@ -452,9 +568,11 @@ TableInstance::TableInstance (TableFactory *factory,
       m_single_quotation_state (false),
       m_forward (false),
       m_focused (false),
+      m_table_generation (factory->m_table_generation),
       m_inputing_caret (0),
       m_inputing_key (0),
-      m_iconv (encoding)
+      m_iconv (encoding),
+      m_add_phrase_mode (0)
 {
     m_full_width_letter [0] = m_factory->m_table.is_def_full_width_letter ();
     m_full_width_letter [1] = false;
@@ -462,6 +580,13 @@ TableInstance::TableInstance (TableFactory *factory,
     m_full_width_punct [0] = m_factory->m_table.is_def_full_width_punct ();
     m_full_width_punct [1] = false;
 
+    set_candidate_labels ();
+    m_lookup_table.show_cursor ();
+}
+
+void
+TableInstance::set_candidate_labels ()
+{
     char buf [2] = { 0, 0 };
 
     std::vector <KeyEvent>   keys = m_factory->m_table.get_select_keys ();
@@ -474,7 +599,20 @@ TableInstance::TableInstance (TableFactory *factory,
 
     m_lookup_table.set_candidate_labels (labels);
     m_lookup_table.set_page_size        (keys.size ());
-    m_lookup_table.show_cursor ();
+}
+
+// The factory may have swapped in a reloaded table (another instance's
+// focus_in). Our candidates and converted phrases are offsets into the old
+// one, so drop the composition rather than read the new table through them.
+void
+TableInstance::sync_table ()
+{
+    if (m_table_generation == m_factory->m_table_generation)
+        return;
+
+    m_table_generation = m_factory->m_table_generation;
+    set_candidate_labels ();
+    reset ();
 }
 
 TableInstance::~TableInstance ()
@@ -489,6 +627,8 @@ TableInstance::process_key_event (const KeyEvent& rawkey)
     bool ret = false;
 
     if (!m_focused) return false;
+
+    sync_table ();
 
     // capture the mode switch key events
     if (match_key_event (m_factory->m_mode_switch_keys, key) ||
@@ -655,6 +795,7 @@ TableInstance::process_key_event (const KeyEvent& rawkey)
 void
 TableInstance::select_candidate (unsigned int item)
 {
+    sync_table ();
     lookup_select (item);
 }
 
@@ -668,12 +809,14 @@ TableInstance::update_lookup_table_page_size (unsigned int page_size)
 void
 TableInstance::lookup_table_page_up ()
 {
+    sync_table ();
     lookup_page_up ();
 }
 
 void
 TableInstance::lookup_table_page_down ()
 {
+    sync_table ();
     lookup_page_down ();
 }
 
@@ -682,6 +825,8 @@ TableInstance::move_preedit_caret (unsigned int pos)
 {
     uint32 len = 0;
     size_t i;
+
+    sync_table ();
 
     for (i=0; i<m_converted_strings.size (); ++i) {
         if (pos >= len && pos < len + m_converted_strings [i].length ()) {
@@ -772,6 +917,12 @@ TableInstance::focus_in ()
 {
     m_focused = true;
 
+    // Pick up an edited table file at focus time. Other instances may hold
+    // offsets into the old table; each drops them in sync_table () before
+    // using them again.
+    m_factory->reload_table ();
+    sync_table ();
+
     if (m_add_phrase_mode != 1) {
         m_last_committed = WideString ();
         m_add_phrase_mode = 0;
@@ -843,12 +994,20 @@ TableInstance::refresh_status_property ()
     }
 }
 
+// The label states the mode we are IN, not the toggle it performs, so a
+// label-only UI can show it. scim-panel-gtk distinguishes the two modes by the
+// icon, but ibus panels (gnome-shell's input-source menu, ibus-ui-gtk3) render
+// the label, and a fixed "Full/Half Letter" left the user unable to tell which
+// mode was active. The status property already worked this way -- it shows the
+// current mode as "En" or the table's status prompt.
 void
 TableInstance::refresh_letter_property ()
 {
     if (m_focused && m_factory->m_table.is_use_full_width_letter ()) {
+        bool full = m_full_width_letter [m_forward?1:0];
+        m_factory->m_letter_property.set_label (full ? _("Full Letter") : _("Half Letter"));
         m_factory->m_letter_property.set_icon (
-            m_full_width_letter [m_forward?1:0] ? SCIM_FULL_LETTER_ICON : SCIM_HALF_LETTER_ICON);
+            full ? SCIM_FULL_LETTER_ICON : SCIM_HALF_LETTER_ICON);
         update_property (m_factory->m_letter_property);
     }
 }
@@ -857,8 +1016,10 @@ void
 TableInstance::refresh_punct_property ()
 {
     if (m_focused && m_factory->m_table.is_use_full_width_punct ()) {
+        bool full = m_full_width_punct [m_forward?1:0];
+        m_factory->m_punct_property.set_label (full ? _("Full Punct") : _("Half Punct"));
         m_factory->m_punct_property.set_icon (
-            m_full_width_punct [m_forward?1:0] ? SCIM_FULL_PUNCT_ICON : SCIM_HALF_PUNCT_ICON);
+            full ? SCIM_FULL_PUNCT_ICON : SCIM_HALF_PUNCT_ICON);
         update_property (m_factory->m_punct_property);
     }
 }
@@ -1337,7 +1498,7 @@ TableInstance::lookup_page_up ()
 {
     if (m_inputted_keys.size () &&
          m_lookup_table.get_current_page_size () <
-         m_lookup_table.number_of_candidates ()) {
+         (int) m_lookup_table.number_of_candidates ()) {
 
         m_lookup_table.page_up ();
         refresh_lookup_table (true, false);
@@ -1353,10 +1514,10 @@ TableInstance::lookup_page_down ()
 {
     if (m_inputted_keys.size () && 
          m_lookup_table.get_current_page_size () <
-         m_lookup_table.number_of_candidates ()) {
+         (int) m_lookup_table.number_of_candidates ()) {
 
         if (!m_lookup_table.page_down ())
-            while (m_lookup_table.page_up ()) NULL;
+            while (m_lookup_table.page_up ()) {}
 
         refresh_lookup_table (true, false);
         refresh_preedit ();
@@ -1467,7 +1628,7 @@ TableInstance::delete_phrase ()
 void
 TableInstance::lookup_to_converted (int index)
 {
-    if (index < 0 || index >= m_lookup_table.number_of_candidates ())
+    if (index < 0 || index >= (int) m_lookup_table.number_of_candidates ())
         return;
 
     uint32 offset  = m_lookup_table_indexes [index];
@@ -1559,7 +1720,7 @@ TableInstance::refresh_preedit ()
 
     // Fill the preedit string.
     if (m_factory->m_table.is_auto_fill () &&
-        m_converted_strings.size () == inputted_keys - 1 &&
+        (int) m_converted_strings.size () == inputted_keys - 1 &&
         m_inputing_caret == m_inputted_keys [m_inputing_key].length () &&
         m_lookup_table.number_of_candidates ()) {
 
@@ -1574,7 +1735,7 @@ TableInstance::refresh_preedit ()
         i = m_converted_strings.size ();
         caret = start = preedit_string.length ();
 
-        for (i = m_converted_strings.size (); i < inputted_keys; ++i) {
+        for (i = m_converted_strings.size (); i < (size_t) inputted_keys; ++i) {
             if (m_factory->m_table.is_show_key_prompt ()) {
                 preedit_string += m_factory->m_table.get_key_prompt (m_inputted_keys [i]);
                 if (i == m_inputing_key)
@@ -1588,7 +1749,7 @@ TableInstance::refresh_preedit ()
             if (i == m_converted_strings.size ())
                 length = preedit_string.length () - start;
 
-            if (i < inputted_keys - 1)
+            if (i < (size_t) (inputted_keys - 1))
                 preedit_string.push_back ((ucs4_t)' ');
 
             if (i < m_inputing_key)

@@ -39,6 +39,7 @@
 #define Uses_SCIM_LOOKUP_TABLE
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <scim.h>
 #include <sys/mman.h>
 #include "scim_generic_table.h"
@@ -163,6 +164,7 @@ GenericTableHeader::clear ()
     m_author = String ();
     m_languages = String ();
     m_status_prompt = String ();
+    m_symbol = String ();
     m_valid_input_chars = String ();
     m_key_end_chars = String ();
     m_single_wildcard_chars = String ();
@@ -283,6 +285,8 @@ GenericTableHeader::load (FILE *fp)
             m_keyboard_layout = scim_string_to_keyboard_layout (valuestr);
         } else if (paramstr == "STATUS_PROMPT") {
             m_status_prompt = valuestr;
+        } else if (paramstr == "SYMBOL") {
+            m_symbol = valuestr;
         } else if (paramstr == "SHOW_KEY_PROMPT") { //Get show_key_prompt value.
             if (valuestr == "TRUE" || valuestr == "true" || valuestr == "True")
                 m_show_key_prompt = true;
@@ -487,6 +491,11 @@ GenericTableHeader::save (FILE *fp)
         fprintf (fp, "STATUS_PROMPT = %s\n", m_status_prompt.c_str ());
     else
         fprintf (fp, "### STATUS_PROMPT =\n");
+
+    if (m_symbol.length ())
+        fprintf (fp, "SYMBOL = %s\n", m_symbol.c_str ());
+    else
+        fprintf (fp, "### SYMBOL =\n");
 
     fprintf (fp, "KEYBOARD_LAYOUT = %s\n", scim_keyboard_layout_to_string (m_keyboard_layout).c_str ());
     fprintf (fp, "VALID_INPUT_CHARS = %s\n", m_valid_input_chars.c_str ());
@@ -912,6 +921,26 @@ GenericTableContent::~GenericTableContent ()
 }
 
 void
+GenericTableContent::swap (GenericTableContent &other)
+{
+    std::swap (m_char_attrs,                other.m_char_attrs);
+    std::swap (m_single_wildcard_char,      other.m_single_wildcard_char);
+    std::swap (m_multi_wildcard_char,       other.m_multi_wildcard_char);
+    std::swap (m_max_key_length,            other.m_max_key_length);
+    std::swap (m_mmapped,                   other.m_mmapped);
+    std::swap (m_mmapped_size,              other.m_mmapped_size);
+    std::swap (m_mmapped_ptr,               other.m_mmapped_ptr);
+    std::swap (m_content,                   other.m_content);
+    std::swap (m_content_size,              other.m_content_size);
+    std::swap (m_content_allocated_size,    other.m_content_allocated_size);
+    std::swap (m_updated,                   other.m_updated);
+    std::swap (m_offsets,                   other.m_offsets);
+    std::swap (m_offsets_attrs,             other.m_offsets_attrs);
+    m_offsets_by_phrases.swap (other.m_offsets_by_phrases);
+    std::swap (m_offsets_by_phrases_inited, other.m_offsets_by_phrases_inited);
+}
+
+void
 GenericTableContent::set_single_wildcard_chars (const String &single)
 {
     if (m_max_key_length) {
@@ -1032,13 +1061,14 @@ GenericTableContent::load_text (FILE *fp)
     std::vector <uint32> frequencies;
 
     uint32 freq;
-    uint32 lengths_count [SCIM_GT_MAX_KEY_LENGTH];
+    // Indexed by key length, which may be SCIM_GT_MAX_KEY_LENGTH itself.
+    uint32 lengths_count [SCIM_GT_MAX_KEY_LENGTH + 1];
 
     size_t i;
 
     clear ();
 
-    for (i = 0; i < SCIM_GT_MAX_KEY_LENGTH; ++i)
+    for (i = 0; i <= SCIM_GT_MAX_KEY_LENGTH; ++i)
         lengths_count [i] = 0;
 
     if (_get_line (fp) != String ("BEGIN_TABLE"))
@@ -1172,7 +1202,8 @@ GenericTableContent::load_binary (FILE *fp, bool mmapped)
     end_pos = ftell (fp);
     fseek (fp, cur_pos, SEEK_SET);
 
-    if (end_pos < content_size)
+    // The content starts after the header, so it has to fit in what is left.
+    if (cur_pos < 0 || end_pos < cur_pos || (unsigned long) (end_pos - cur_pos) < content_size)
         return false;
 
     if (mmapped) {
@@ -1209,11 +1240,21 @@ GenericTableContent::load_binary (FILE *fp, bool mmapped)
     uint32 key_length;
     uint32 phrase_length;
 
-    while (p - m_content < m_content_size) {
+    // A damaged or hand-made file must not send the index, or anything that
+    // reads a record later, outside the content.
+    while ((size_t) (p - m_content) < m_content_size) {
+        size_t left = m_content_size - (size_t) (p - m_content);
+
+        if (left < 4) {
+            clear ();
+            return false;
+        }
+
         key_length = static_cast<uint32> ((*p) & 0x3F);
         phrase_length = static_cast<uint32> (*(p+1));
 
-        if (!key_length || !phrase_length) {
+        if (!key_length || !phrase_length || key_length > m_max_key_length ||
+            left < 4 + key_length + phrase_length) {
             clear ();
             return false;
         }
@@ -2072,7 +2113,7 @@ GenericTableContent::init_offsets_by_phrases () const
 
     m_offsets_by_phrases.clear ();
 
-    for (int i = 0; i < m_max_key_length; ++i) {
+    for (int i = 0; i < (int) m_max_key_length; ++i) {
         m_offsets_by_phrases.insert (m_offsets_by_phrases.end (),
                                      m_offsets [i].begin (),
                                      m_offsets [i].end ());
@@ -2118,9 +2159,9 @@ GenericTableContent::get_max_phrase_length () const
 
     int max_len = 0;
 
-    for (int i = 0; i < m_max_key_length; ++i) {
+    for (int i = 0; i < (int) m_max_key_length; ++i) {
         for (std::vector <uint32>::const_iterator j = m_offsets [i].begin (); j != m_offsets [i].end (); ++j)
-            if (get_phrase_length (*j) > max_len)
+            if ((int) get_phrase_length (*j) > max_len)
                 max_len = get_phrase_length (*j);
     }
 
@@ -2163,6 +2204,19 @@ GenericTableLibrary::init (const String &sys, const String &usr, const String &f
     return ok;
 }
 
+void
+GenericTableLibrary::swap (GenericTableLibrary &other)
+{
+    std::swap (m_header,         other.m_header);
+    m_sys_content.swap (other.m_sys_content);
+    m_usr_content.swap (other.m_usr_content);
+    std::swap (m_sys_file,       other.m_sys_file);
+    std::swap (m_usr_file,       other.m_usr_file);
+    std::swap (m_freq_file,      other.m_freq_file);
+    std::swap (m_header_loaded,  other.m_header_loaded);
+    std::swap (m_content_loaded, other.m_content_loaded);
+}
+
 bool
 GenericTableLibrary::load_header ()
 {
@@ -2181,7 +2235,6 @@ GenericTableLibrary::load_header ()
     GenericTableHeader header;
 
     bool ok = false;
-    bool binary = false;
 
     magic   = _get_line (fp);
     version = _get_line (fp);
@@ -2342,99 +2395,155 @@ GenericTableLibrary::load_content () const
     return m_content_loaded;
 }
 
+// Each file is written beside the original and renamed over it only once it
+// is complete, so a full disk or a crash leaves the previous file rather than
+// a truncated one. The rename also leaves processes that map the old file
+// alone, which is what unlinking it first used to be for. The temporary name
+// is hidden, so a file left behind by a crash is not listed as a table.
+static FILE *
+open_table_temp (const String &file, String &tmp)
+{
+    char pid [32];
+    snprintf (pid, sizeof (pid), ".%ld.tmp", (long) getpid ());
+
+    String::size_type slash = file.rfind (SCIM_PATH_DELIM);
+    if (slash == String::npos)
+        tmp = "." + file + pid;
+    else
+        tmp = file.substr (0, slash + 1) + "." + file.substr (slash + 1) + pid;
+    unlink (tmp.c_str ());
+
+    int fd = open (tmp.c_str (), O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) return 0;
+
+    FILE *fp = fdopen (fd, "wb");
+    if (!fp) {
+        close (fd);
+        unlink (tmp.c_str ());
+    }
+    return fp;
+}
+
+static bool
+finish_table_temp (FILE *fp, const String &tmp, const String &file, bool ok,
+                   struct stat *st = 0)
+{
+    if (fflush (fp) != 0 || fsync (fileno (fp)) != 0)
+        ok = false;
+    if (ok && st && fstat (fileno (fp), st) != 0)
+        ok = false;
+    if (fclose (fp) != 0)
+        ok = false;
+    if (ok && rename (tmp.c_str (), file.c_str ()) != 0)
+        ok = false;
+    if (!ok)
+        unlink (tmp.c_str ());
+    return ok;
+}
+
 bool
-GenericTableLibrary::save (const String &sys, const String &usr, const String &freq, bool binary)
+GenericTableLibrary::save (const String &sys, const String &usr, const String &freq, bool binary,
+                           struct stat *usr_stat)
 {
     if (!load_content ()) return false;
 
-    FILE *sys_fp = 0, *usr_fp = 0, *freq_fp = 0;
-    bool sys_saved = false;
-    bool usr_saved = false;
-    bool freq_saved = false;
-    bool ok = true;
+    // Writing clears these; a failed file puts back the ones it cleared.
+    const bool header_updated = m_header.updated ();
+    const bool sys_updated    = m_sys_content.updated ();
+    const bool usr_updated    = m_usr_content.updated ();
 
-    // First unlink the table files to avoid crashing the exsiting scim processes
-    // which are mapping the same files.
-    if (sys.length ()) unlink (sys.c_str ());
-    if (usr.length ()) unlink (usr.c_str ());
-    if (freq.length ()) unlink (freq.c_str ());
+    bool all_saved = true;
+    String tmp;
+    FILE *fp;
 
-    if (sys.length () && m_sys_content.valid ())
-        sys_fp  = fopen (sys.c_str (), "wb");
+    // Only files about to be rewritten are touched: the frequency file in
+    // particular holds what was learned and must survive a save that only
+    // changed user phrases.
+    if (sys.length () && m_sys_content.valid ()) {
+        bool ok = false;
+        if ((fp = open_table_temp (sys, tmp)) != 0) {
+            ok = (fprintf (fp, "%s\n%s\n",
+                    (binary ?
+                     scim_generic_table_phrase_lib_binary_header :
+                     scim_generic_table_phrase_lib_text_header),
+                    scim_generic_table_phrase_lib_version) > 0);
 
-    if (usr.length () && m_usr_content.valid ())
-        usr_fp  = fopen (usr.c_str (), "wb");
+            if (ok)
+                ok = m_header.save (fp);
 
-    if (freq.length () && m_sys_content.updated ())
-        freq_fp = fopen (freq.c_str (), "wb");
+            if (ok) {
+                if (binary)
+                    ok = m_sys_content.save_binary (fp);
+                else
+                    ok = m_sys_content.save_text (fp);
+            }
 
-    if (sys_fp) {
-        ok = (fprintf (sys_fp, "%s\n%s\n",
-                (binary ?
-                 scim_generic_table_phrase_lib_binary_header :
-                 scim_generic_table_phrase_lib_text_header),
-                scim_generic_table_phrase_lib_version) > 0);
-
-        if (ok)
-            ok = m_header.save (sys_fp);
-
-        if (ok) {
-            if (binary)
-                ok = m_sys_content.save_binary (sys_fp);
-            else
-                ok = m_sys_content.save_text (sys_fp);
+            ok = finish_table_temp (fp, tmp, sys, ok);
         }
-
-        sys_saved = ok;
-
-        fclose (sys_fp);
+        if (!ok) {
+            all_saved = false;
+            if (header_updated) m_header.set_updated ();
+            if (sys_updated) m_sys_content.set_updated ();
+        }
     }
 
-    if (usr_fp) {
-        ok = (fprintf (usr_fp, "%s\n%s\n",
-                (binary ?
-                 scim_generic_table_phrase_lib_binary_header :
-                 scim_generic_table_phrase_lib_text_header),
-                scim_generic_table_phrase_lib_version) > 0);
+    if (usr.length () && m_usr_content.valid ()) {
+        bool ok = false;
+        if ((fp = open_table_temp (usr, tmp)) != 0) {
+            ok = (fprintf (fp, "%s\n%s\n",
+                    (binary ?
+                     scim_generic_table_phrase_lib_binary_header :
+                     scim_generic_table_phrase_lib_text_header),
+                    scim_generic_table_phrase_lib_version) > 0);
 
-        if (ok)
-            ok = m_header.save (usr_fp);
+            if (ok)
+                ok = m_header.save (fp);
 
-        if (ok) {
-            if (binary)
-                ok = m_usr_content.save_binary (usr_fp);
-            else
-                ok = m_usr_content.save_text (usr_fp);
+            if (ok) {
+                if (binary)
+                    ok = m_usr_content.save_binary (fp);
+                else
+                    ok = m_usr_content.save_text (fp);
+            }
+
+            ok = finish_table_temp (fp, tmp, usr, ok, usr_stat);
         }
-
-        usr_saved = ok;
-
-        fclose (usr_fp);
+        if (!ok) {
+            all_saved = false;
+            if (header_updated) m_header.set_updated ();
+            if (usr_updated) m_usr_content.set_updated ();
+        }
     }
 
-    if (freq_fp) {
-        ok = (fprintf (freq_fp, "%s\n%s\n",
-                (binary ?
-                 scim_generic_table_freq_lib_binary_header :
-                 scim_generic_table_freq_lib_text_header),
-                scim_generic_table_freq_lib_version) > 0);
+    if (freq.length () && sys_updated) {
+        bool ok = false;
+        if ((fp = open_table_temp (freq, tmp)) != 0) {
+            ok = (fprintf (fp, "%s\n%s\n",
+                    (binary ?
+                     scim_generic_table_freq_lib_binary_header :
+                     scim_generic_table_freq_lib_text_header),
+                    scim_generic_table_freq_lib_version) > 0);
 
-        if (ok)
-            ok = m_header.save (freq_fp);
+            if (ok)
+                ok = m_header.save (fp);
 
-        if (ok) {
-            if (binary)
-                ok = m_sys_content.save_freq_binary (freq_fp);
-            else
-                ok = m_sys_content.save_freq_text (freq_fp);
+            if (ok) {
+                if (binary)
+                    ok = m_sys_content.save_freq_binary (fp);
+                else
+                    ok = m_sys_content.save_freq_text (fp);
+            }
+
+            ok = finish_table_temp (fp, tmp, freq, ok);
         }
-
-        freq_saved = ok;
-
-        fclose (freq_fp);
+        if (!ok) {
+            all_saved = false;
+            if (header_updated) m_header.set_updated ();
+            m_sys_content.set_updated ();
+        }
     }
 
-    return sys_saved || usr_saved || freq_saved;
+    return all_saved;
 }
 
 class IndexCompareByKeyLenAndFreqInLibrary
