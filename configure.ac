@@ -1,6 +1,6 @@
 # Process this file with autoconf to produce a configure script.
 AC_PREREQ([2.71])
-AC_INIT([scim-tables], [0.5.14.1], [https://github.com/scim-im/scim-tables])
+AC_INIT([scim-tables], [1.0.0], [https://github.com/scim-im/scim-tables])
 # do not forget to edit skim/configure.in.in to change the version
 AC_CONFIG_SRCDIR([src/scim_table_imengine.h])
 AC_CONFIG_MACRO_DIRS([m4])
@@ -55,7 +55,7 @@ CXXFLAGS="$CXXFLAGS $SCIM_TABLES_WARNING_FLAGS"
 
 AC_TYPE_SIZE_T
 
-SCIM_VERSION=1.4.9
+SCIM_VERSION=1.5.0
 AC_SUBST(SCIM_VERSION)
 
 # Check SCIM 

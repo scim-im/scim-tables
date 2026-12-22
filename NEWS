@@ -1,0 +1,10 @@
+2026-12-22 Tz-Huan Huang <tzhuan@gmail.com> 1.0.0
+* requires scim 1.5.0 and a C++17 compiler
+* user tables follow scim's user data directory ($XDG_CONFIG_HOME/scim;
+  an existing ~/.scim keeps being used)
+* reload a table when its file changes on disk, without losing edits
+* save table files atomically, and validate binary tables before use
+* SYMBOL header for short engine labels, set for the shipped tables
+* table setup UI ported to GTK4
+* scim-make-table exits non-zero on a failed save
+* Indonesian tables are built and installed
